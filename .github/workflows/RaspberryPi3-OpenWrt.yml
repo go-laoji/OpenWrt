@@ -2,191 +2,307 @@ name: RaspberryPi3 OpenWrt
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish a release when building the default branch'
+        type: boolean
+        default: true
   schedule:
-    - cron: 0 23 * * 1
+    - cron: '0 23 * * 1'
+  push:
+    branches: [main, develop, 'feature/**']
+    paths:
+      - '.github/workflows/RaspberryPi3-OpenWrt.yml'
+      - 'configs/rpi3.config'
+      - 'configs/extra.config'
+      - 'diy-script.sh'
+      - 'scripts/**'
+      - 'files/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: raspberrypi3-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
 
 env:
+  TZ: Asia/Shanghai
   REPO_URL: https://github.com/coolsnowwolf/lede
   REPO_BRANCH: master
+  OPENWRT_DIR: /workdir/openwrt
   CONFIG_FILE: configs/rpi3.config
   EXTRA_CONFIG: configs/extra.config
   DIY_SCRIPT: diy-script.sh
   CLASH_KERNEL: arm64
   CACHE_TOOLCHAIN: true
   UPLOAD_BIN_DIR: false
-  FIRMWARE_RELEASE: true
   FIRMWARE_TAG: RaspberryPi3
-  TZ: Asia/Shanghai
+  REQUIRED_PACKAGES: >-
+    apk-openssl luci-app-ddns-go luci-app-store luci-compat luci-lib-taskd
+    luci-lib-xterm taskd libuci-lua tar xz-utils
+    luci-theme-argon luci-app-openclash luci-app-adguardhome luci-app-oaf
+    luci-app-passwall luci-app-passwall2 luci-app-ssr-plus
 
 jobs:
-  Build:
-    runs-on: ubuntu-22.04
-
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    outputs:
+      firmware_id: ${{ steps.firmware.outputs.artifact-id }}
+      tag: ${{ steps.collect.outputs.tag }}
     steps:
-    - name: Check Server Performance
-      run: |
-        echo "警告⚠"
-        echo "分配的服务器性能有限，若选择的插件过多，务必注意CPU性能！"
-        echo -e "已知CPU型号(降序): 7763，8370C，8272CL，8171M，E5-2673\n"
-        echo "--------------------------CPU信息--------------------------"
-        echo "CPU物理数量: $(cat /proc/cpuinfo | grep "physical id" | sort | uniq | wc -l)"
-        echo "CPU核心数量: $(nproc)"
-        echo -e "CPU型号信息:$(cat /proc/cpuinfo | grep -m1 name | awk -F: '{print $2}')\n"
-        echo "--------------------------内存信息--------------------------"
-        echo "已安装内存详细信息:"
-        echo -e "$(sudo lshw -short -C memory | grep GiB)\n"
-        echo "--------------------------硬盘信息--------------------------"
-        echo "硬盘数量: $(ls /dev/sd* | grep -v [1-9] | wc -l)" && df -hT
+      - name: Checkout configuration
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-    - name: Initialization Environment
-      env:
-        DEBIAN_FRONTEND: noninteractive
-      run: |
-        docker rmi $(docker images -q)
-        sudo rm -rf /usr/share/dotnet /etc/apt/sources.list.d /usr/local/lib/android $AGENT_TOOLSDIRECTORY
-        sudo -E apt-get -y purge azure-cli ghc* zulu* llvm* firefox google* dotnet* powershell openjdk* mongodb* moby* || true
-        sudo -E apt-get -y update
-        sudo -E apt-get -y install $(curl -fsSL is.gd/depends_ubuntu_2204)
-        sudo -E systemctl daemon-reload
-        sudo -E apt-get -y autoremove --purge
-        sudo -E apt-get -y clean
-        sudo timedatectl set-timezone "$TZ"
+      - name: Check build inputs
+        run: |
+          mkdir -p build-logs
+          for file in "$CONFIG_FILE" "$EXTRA_CONFIG" "$DIY_SCRIPT" scripts/init-settings.sh scripts/preset-terminal-tools.sh; do
+            test -s "$file"
+          done
+          for script in "$DIY_SCRIPT" scripts/init-settings.sh scripts/preset-terminal-tools.sh; do bash -n "$script"; done
 
-    - name: Combine Disks
-      uses: easimon/maximize-build-space@master
-      with:
-        swap-size-mb: 1024
-        temp-reserve-mb: 100
-        root-reserve-mb: 1024
+      - name: Prepare Linux build environment
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang llvm lld flex bison gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev libelf-dev dwarves libglib2.0-dev \
+            python3 python3-setuptools python3-pyelftools libpython3-dev rsync swig unzip \
+            zlib1g-dev file wget curl ccache device-tree-compiler jq pkgconf \
+            subversion tar zstd xsltproc quilt libtool autoconf automake \
+            autopoint cmake ninja-build libgmp-dev libmpc-dev libmpfr-dev \
+            bzip2 cpio genisoimage gperf help2man intltool libfuse-dev libreadline-dev \
+            p7zip-full patch qemu-utils scons squashfs-tools texinfo uglifyjs xmlto xxd xz-utils
+          sudo apt-get clean
+          sudo mkdir -p /workdir
+          sudo chown "$(id -u):$(id -g)" /workdir
+          df -hT /workdir
 
-    - name: Checkout
-      uses: actions/checkout@main
+      - name: Fetch latest LEDE and install feeds
+        run: |
+          exec > >(tee build-logs/prepare.log) 2>&1
+          git clone --depth=1 --single-branch --branch "$REPO_BRANCH" "$REPO_URL" "$OPENWRT_DIR"
+          cd "$OPENWRT_DIR"
+          # diy-script.sh already supplies helloworld under package/luci-app-ssr-plus.
+          sed -i '/^src-git helloworld /d' feeds.conf.default
+          echo 'src-git istore https://github.com/istoreos/istore.git;main' >> feeds.conf.default
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
 
-    - name: Clone Source Code
-      run: |
-        df -hT $GITHUB_WORKSPACE
-        git clone $REPO_URL -b $REPO_BRANCH openwrt
-        cd openwrt
-        echo "OPENWRT_PATH=$PWD" >> $GITHUB_ENV
-        COMMIT_AUTHOR=$(git show -s --date=short --format="作者: %an")
-        echo "COMMIT_AUTHOR=$COMMIT_AUTHOR" >> $GITHUB_ENV
-        COMMIT_DATE=$(git show -s --date=short --format="时间: %ci")
-        echo "COMMIT_DATE=$COMMIT_DATE" >> $GITHUB_ENV
-        COMMIT_MESSAGE=$(git show -s --date=short --format="内容: %s")
-        echo "COMMIT_MESSAGE=$COMMIT_MESSAGE" >> $GITHUB_ENV
-        COMMIT_HASH=$(git show -s --date=short --format="hash: %H")
-        echo "COMMIT_HASH=$COMMIT_HASH" >> $GITHUB_ENV
+      - name: Apply Raspberry Pi plugins and install iStore
+        env:
+          FEEDS_INDEX_ONLY: true
+          LEGACY_HOSTAPD_PATCH: false
+        run: |
+          exec > >(tee build-logs/plugins.log) 2>&1
+          cd "$OPENWRT_DIR"
+          if [[ -d "$GITHUB_WORKSPACE/files" ]]; then
+            mkdir -p files
+            cp -a "$GITHUB_WORKSPACE/files/." files/
+          fi
+          istore=(luci-app-store luci-lib-taskd luci-lib-xterm taskd)
+          for pkg in "${istore[@]}"; do test -s "feeds/istore/luci/$pkg/Makefile"; done
+          bash -e "$GITHUB_WORKSPACE/$DIY_SCRIPT"
+          ./scripts/feeds install -f -p istore "${istore[@]}"
+          for pkg in "${istore[@]}"; do
+            test "package/feeds/istore/$pkg" -ef "feeds/istore/luci/$pkg"
+          done
+          # Use the DIY OpenAppFilter and the EQoS recipe without Qualcomm NSS dependencies.
+          for feed_link in package/feeds/packages/open-app-filter package/feeds/luci/luci-app-eqos; do
+            if [[ -L "$feed_link" ]]; then unlink "$feed_link"; fi
+          done
+          # Use LEDE's default TLS provider to break the SSR Plus / firewall dependency cycle.
+          sed -i 's/@(PACKAGE_libustream-mbedtls||PACKAGE_libustream-openssl||PACKAGE_libustream-wolfssl)/+libustream-openssl/' \
+            package/luci-app-ssr-plus/luci-app-ssr-plus/Makefile
+          bash -e "$GITHUB_WORKSPACE/scripts/preset-terminal-tools.sh"
+          # Current OpenClash uses the Meta core. The old dev and premium URLs are gone.
+          mkdir -p files/etc/openclash/core files/usr/bin/AdGuardHome
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/vernesong/OpenClash/core/master/meta/clash-linux-$CLASH_KERNEL.tar.gz" \
+            | tar -xzO > files/etc/openclash/core/clash_meta
+          for data in GeoIP GeoSite; do
+            curl -fsSL --retry 3 "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/${data,,}.dat" \
+              -o "files/etc/openclash/$data.dat"
+          done
+          curl -fsSL --retry 3 "https://github.com/AdguardTeam/AdGuardHome/releases/latest/download/AdGuardHome_linux_$CLASH_KERNEL.tar.gz" \
+            | tar -xzO AdGuardHome/AdGuardHome > files/usr/bin/AdGuardHome/AdGuardHome
+          chmod 755 files/etc/openclash/core/clash_meta files/usr/bin/AdGuardHome/AdGuardHome
+          install -Dm755 "$GITHUB_WORKSPACE/scripts/init-settings.sh" files/etc/uci-defaults/99-init-settings
+          {
+            echo "Configuration: $GITHUB_SHA"
+            echo "LEDE: $REPO_URL $REPO_BRANCH $(git rev-parse HEAD)"
+            ./scripts/feeds list -s -f
+          } > "$GITHUB_WORKSPACE/build-logs/build-inputs.txt"
 
-    - name: Generate Variables
-      run: |
-        cp $CONFIG_FILE $OPENWRT_PATH/.config
-        cd $OPENWRT_PATH
-        make defconfig > /dev/null 2>&1
-        SOURCE_REPO="$(echo $REPO_URL | awk -F '/' '{print $(NF)}')"
-        echo "SOURCE_REPO=$SOURCE_REPO" >> $GITHUB_ENV
-        DEVICE_TARGET=$(cat .config | grep CONFIG_TARGET_BOARD | awk -F '"' '{print $2}')
-        echo "DEVICE_TARGET=$DEVICE_TARGET" >> $GITHUB_ENV
-        DEVICE_SUBTARGET=$(cat .config | grep CONFIG_TARGET_SUBTARGET | awk -F '"' '{print $2}')
-        echo "DEVICE_SUBTARGET=$DEVICE_SUBTARGET" >> $GITHUB_ENV
+      - name: Expand and verify Raspberry Pi 3 configuration
+        run: |
+          awk '1' "$CONFIG_FILE" "$EXTRA_CONFIG" > "$OPENWRT_DIR/.config"
+          cd "$OPENWRT_DIR"
+          logs="$GITHUB_WORKSPACE/build-logs"
+          make defconfig 2>&1 | tee "$logs/defconfig.log"
+          cp .config "$logs/expanded.config"
+          if grep -iE 'error:|recursive dependency detected|syntax error' "$logs/defconfig.log"; then
+            echo '::error::LEDE configuration failed'
+            exit 1
+          fi
+          ./scripts/diffconfig.sh > "$logs/config.diff"
+          # Keep retired or renamed optional plugins visible as the upstream feeds change.
+          awk -F= 'NR==FNR { enabled[$0]=1; next }
+            /^CONFIG_PACKAGE_luci-app-[a-zA-Z0-9.-]+=y$/ && !($0 in enabled) { print substr($1,16) }
+          ' .config "$GITHUB_WORKSPACE/$EXTRA_CONFIG" > "$logs/missing-apps.txt"
+          if [[ -s "$logs/missing-apps.txt" ]]; then
+            echo "::warning::Unselected LuCI apps: $(paste -sd, "$logs/missing-apps.txt")"
+          fi
+          for option in TARGET_bcm27xx TARGET_bcm27xx_bcm2710 TARGET_bcm27xx_bcm2710_DEVICE_rpi-3 TARGET_ROOTFS_SQUASHFS TARGET_ROOTFS_TARGZ USE_APK; do
+            grep -Fxq "CONFIG_$option=y" .config || { echo "::error::Missing $option"; exit 1; }
+          done
+          for pkg in $REQUIRED_PACKAGES; do
+            grep -Fxq "CONFIG_PACKAGE_$pkg=y" .config || { echo "::error::Missing package $pkg"; exit 1; }
+          done
 
-    - name: Cache Toolchain
-      if: env.CACHE_TOOLCHAIN == 'true'
-      uses: HiGarfield/cachewrtbuild@main
-      with:
-        ccache: false
-        mixkey: ${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}
-        prefix: ${{ env.OPENWRT_PATH }}
+      - name: Cache toolchain
+        if: env.CACHE_TOOLCHAIN == 'true'
+        uses: HiGarfield/cachewrtbuild@3c396d6d42253c392a1c7c2ca996869c3d5b5853
+        with:
+          ccache: false
+          mixkey: lede-${{ env.REPO_BRANCH }}-bcm27xx-bcm2710-apk
+          prefix: ${{ env.OPENWRT_DIR }}
 
-    - name: Install Feeds
-      run: |
-        cd $OPENWRT_PATH
-        ./scripts/feeds update -a
-        ./scripts/feeds install -a
+      - name: Download sources
+        run: |
+          cd "$OPENWRT_DIR"
+          (make download -j8 || make download -j1 V=s) 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/download.log"
 
-    - name: Load Custom Configuration
-      run: |
-        [ -e files ] && mv files $OPENWRT_PATH/files
-        [ -e $CONFIG_FILE ] && mv $CONFIG_FILE $OPENWRT_PATH/.config
-        cat $EXTRA_CONFIG >> $OPENWRT_PATH/.config
-        chmod +x $GITHUB_WORKSPACE/scripts/*.sh
-        chmod +x $DIY_SCRIPT
-        cd $OPENWRT_PATH
-        $GITHUB_WORKSPACE/$DIY_SCRIPT
-        $GITHUB_WORKSPACE/scripts/preset-clash-core.sh $CLASH_KERNEL
-        $GITHUB_WORKSPACE/scripts/preset-terminal-tools.sh
-        $GITHUB_WORKSPACE/scripts/preset-adguard-core.sh $CLASH_KERNEL
+      - name: Compile firmware
+        run: |
+          cd "$OPENWRT_DIR"
+          (make -j"$(nproc)" || make -j1 V=s) 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/compile.log"
 
-    - name: Download DL Package
-      run: |
-        cd $OPENWRT_PATH
-        make defconfig
-        make download -j8
-        find dl -size -1024c -exec ls -l {} \;
-        find dl -size -1024c -exec rm -f {} \;
+      - name: Verify and collect Raspberry Pi 3 firmware
+        id: collect
+        run: |
+          shopt -s nullglob
+          target="$OPENWRT_DIR/bin/targets/bcm27xx/bcm2710"
+          mkdir -p artifacts
+          for suffix in squashfs-factory.img.gz squashfs-sysupgrade.img.gz; do
+            images=("$target"/*-rpi-3-"$suffix")
+            if [[ ${#images[@]} != 1 || ! -s ${images[0]} ]]; then
+              echo "::error::Expected one Raspberry Pi 3 $suffix"
+              exit 1
+            fi
+            cp "${images[0]}" artifacts/
+          done
+          manifests=("$target"/*-rpi-3.manifest)
+          if [[ ${#manifests[@]} != 1 ]]; then
+            echo '::error::Expected one Raspberry Pi 3 package manifest'
+            exit 1
+          fi
+          for pkg in kernel $REQUIRED_PACKAGES; do
+            grep -q "^$pkg " "${manifests[0]}" || { echo "::error::Missing $pkg in firmware"; exit 1; }
+          done
+          cp "${manifests[0]}" artifacts/
+          rootfs=("$target"/*-rpi-3-rootfs.tar.gz)
+          test "${#rootfs[@]}" -eq 1
+          tar -tzf "${rootfs[0]}" > build-logs/rootfs-files.txt
+          for file in usr/bin/apk etc/apk/keys/istore.pem www/luci-static/istore/index.js; do
+            grep -Fxq "./$file" build-logs/rootfs-files.txt || { echo "::error::Missing $file in rootfs"; exit 1; }
+          done
+          for file in "${rootfs[0]}" "$target"/*.buildinfo "$target"/*.json "$target"/*imagebuilder*.tar.*; do
+            cp "$file" artifacts/
+          done
+          cp build-logs/expanded.config artifacts/build.config
+          cp build-logs/{config.diff,build-inputs.txt} artifacts/
+          cd "$OPENWRT_DIR/bin"
+          packages=(packages/*/*/*.apk targets/bcm27xx/bcm2710/packages/*.apk)
+          if (( ${#packages[@]} == 0 )); then
+            echo '::error::No APK packages produced'
+            exit 1
+          fi
+          indexes=(packages/*/*/*.adb targets/bcm27xx/bcm2710/packages/*.adb)
+          tar -czf "$GITHUB_WORKSPACE/artifacts/Packages.tar.gz" "${packages[@]}" "${indexes[@]}"
+          cd "$GITHUB_WORKSPACE/artifacts"
+          sha256sum -- * > sha256sums
+          echo "tag=$FIRMWARE_TAG-$(date +%Y.%m.%d)" >> "$GITHUB_OUTPUT"
+          {
+            echo '### Raspberry Pi 3 / LEDE / bcm27xx-bcm2710'
+            echo "Verified factory and sysupgrade images with ${#packages[@]} APK packages."
+            grep -E '^(kernel|apk-openssl|luci-app-store) ' ./*.manifest
+          } >> "$GITHUB_STEP_SUMMARY"
 
-    - name: Compile Firmware
-      id: compile
-      run: |
-        cd $OPENWRT_PATH
-        mkdir -p files/etc/uci-defaults
-        cp $GITHUB_WORKSPACE/scripts/init-settings.sh files/etc/uci-defaults/99-init-settings
-        echo -e "$(nproc) thread compile"
-        make -j$(nproc) || make -j1 || make -j1 V=s
-        echo "status=success" >> $GITHUB_OUTPUT
-        echo "DATE=$(date +"%Y-%m-%d %H:%M:%S")" >> $GITHUB_ENV
-        echo "FILE_DATE=$(date +"%Y.%m.%d")" >> $GITHUB_ENV
+      - name: Upload verified firmware
+        id: firmware
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: RaspberryPi3-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
 
-    - name: Check Space Usage
-      if: (!cancelled())
-      run: df -hT
+      - name: Upload bin directory
+        if: env.UPLOAD_BIN_DIR == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: RaspberryPi3-bin-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.OPENWRT_DIR }}/bin
+          compression-level: 0
 
-    - name: Upload Bin Directory
-      if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
-      uses: actions/upload-artifact@main
-      with:
-        name: ${{ env.SOURCE_REPO }}-bin-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ env.FILE_DATE }}
-        path: ${{ env.OPENWRT_PATH }}/bin
+      - name: Upload configuration and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: RaspberryPi3-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build-logs/
+            /workdir/openwrt/logs/
+          retention-days: 14
 
-    - name: Organize Files
-      if: steps.compile.outputs.status == 'success'
-      run: |
-        cd $OPENWRT_PATH/bin/targets/*/*
-        cat sha256sums
-        cp $OPENWRT_PATH/.config build.config
-        mv -f $OPENWRT_PATH/bin/packages/*/*/*.ipk packages
-        tar -zcf Packages.tar.gz packages
-        rm -rf packages feeds.buildinfo version.buildinfo
-        echo "KERNEL=$(cat *.manifest | grep ^kernel | cut -d- -f2 | tr -d ' ')" >> $GITHUB_ENV
-        echo "FIRMWARE_PATH=$PWD" >> $GITHUB_ENV
+  publish:
+    needs: build
+    if: >-
+      github.ref_name == github.event.repository.default_branch &&
+      (github.event_name != 'workflow_dispatch' || inputs.publish)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download verified firmware
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.firmware_id }}
+          path: artifacts
+          merge-multiple: true
 
-    - name: Upload Firmware To Artifact
-      if: steps.compile.outputs.status == 'success' && env.FIRMWARE_RELEASE != 'true'
-      uses: actions/upload-artifact@main
-      with:
-        name: ${{ env.SOURCE_REPO }}-firmware-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ env.FILE_DATE }}
-        path: ${{ env.FIRMWARE_PATH }}
-
-    - name: Upload Firmware To Release
-      if: steps.compile.outputs.status == 'success' && env.FIRMWARE_RELEASE == 'true'
-      uses: ncipollo/release-action@v1
-      with:
-        name: R${{ env.DATE }} for ${{ env.FIRMWARE_TAG }}
-        allowUpdates: true
-        tag: ${{ env.FIRMWARE_TAG }}-${{ env.FILE_DATE }}
-        token: ${{ secrets.GITHUB_TOKEN }}
-        artifacts: ${{ env.FIRMWARE_PATH }}/*
-        body: |
-          **This is OpenWrt Firmware for ${{ env.FIRMWARE_TAG }}**
-          ### 📒 固件信息
-          - 💻 平台架构: ${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }} (树莓派3/3B)
-          - ⚽ 固件源码: ${{ env.REPO_URL }}
-          - 💝 源码分支: ${{ env.REPO_BRANCH }}
-          - 🚀 内核版本: ${{ env.KERNEL }}
-          - 🌐 默认地址: 192.168.1.1
-          - 🔑 默认密码: password
-          ### 🧊 固件版本
-          - 固件编译前最后一次➦[主源码](${{ env.REPO_URL }})更新记录
-          - ${{ env.COMMIT_AUTHOR }}
-          - ${{ env.COMMIT_DATE }}
-          - ${{ env.COMMIT_MESSAGE }}
-          - ${{ env.COMMIT_HASH }}
+      - name: Publish Raspberry Pi 3 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          cd artifacts
+          sha256sum -c sha256sums
+          {
+            echo '### Raspberry Pi 3B / 3B+ · bcm27xx/bcm2710 · ARM64'
+            echo '首次刷机使用 factory.img.gz，升级使用 sysupgrade.img.gz。软件包格式为 APK，已集成 iStore。'
+            echo
+            grep -E '^(kernel|apk-openssl|luci-app-store) ' ./*.manifest | sed 's/^/- /'
+            echo "- $(grep '^LEDE:' build-inputs.txt)"
+            echo "- [构建记录]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          } > "$RUNNER_TEMP/release.md"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" ./* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/release.md"
+          else
+            gh release create "$TAG" ./* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "$TAG" --notes-file "$RUNNER_TEMP/release.md"
+          fi
