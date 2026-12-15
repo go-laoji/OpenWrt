@@ -5,8 +5,9 @@ import re
 from pathlib import Path
 
 # Keep v2ray-geoip and v2ray-geosite (Honk's data), but no other proxy cores.
-OTHER_PROXY = re.compile(
-    r"^(?:(?:luci-app|luci-i18n)-)?(?:adguardhome|ikoolproxy|mosdns|smartdns|"
+EXCLUDED_PACKAGES = re.compile(
+    r"^(?:(?:luci-app|luci-i18n)-)?(?:airplay2|shairport-sync|netdata|"
+    r"adguardhome|ikoolproxy|mosdns|smartdns|"
     r"passwall2?|ssr|vssr|shadowsocksr?|xray|v2ray-(?:core|plugin)|sing-box|"
     r"mihomo|clash|nikki|homeproxy|daed?|trojan|naiveproxy|hysteria2?|tuic)"
     r"(?:$|[-_])", re.IGNORECASE
@@ -28,11 +29,11 @@ def merge(profile, shared):
 
 def check(packages, required):
     missing = set(required) - packages
-    unexpected = sorted(pkg for pkg in packages if OTHER_PROXY.match(pkg))
+    unexpected = sorted(pkg for pkg in packages if EXCLUDED_PACKAGES.match(pkg))
     if missing:
         raise SystemExit("Missing packages: " + ", ".join(sorted(missing)))
     if unexpected:
-        raise SystemExit("Unexpected proxy/DNS packages: " + ", ".join(unexpected))
+        raise SystemExit("Unexpected Raspberry Pi 3 packages: " + ", ".join(unexpected))
 
 
 if __name__ == "__main__":
