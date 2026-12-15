@@ -101,6 +101,16 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
+      - name: Fix BCM2712 device trees built by the BCM2710 kernel
+        run: |
+          platform="$OPENWRT_DIR/target/linux/bcm27xx"
+          revert="$platform/patches-6.18/0769-Revert-arm64-dts-Revert-to-upstream.patch"
+          # Apply after the platform patches, only while 0769 puts iommus inside the timer.
+          if [[ -f "$revert" ]] && grep -B1 -F 'iommus = <&iommu4>;' "$revert" | grep -F 'GIC_PPI 10' >/dev/null; then
+            install -Dm644 scripts/999-bcm2712-fix-hvs-and-v3d.patch \
+              "$platform/bcm2710/patches-6.18/999-bcm2712-fix-hvs-and-v3d.patch"
+          fi
+
       - name: Install Honk, OpenClash and iStore
         env:
           HONK_PROFILE: true
