@@ -149,6 +149,17 @@ jobs:
             ./scripts/feeds list -s -f
           } > "$GITHUB_WORKSPACE/build-logs/build-inputs.txt"
 
+      - name: Fix Nginx APK dependencies and Vim runtime staging
+        run: |
+          cd "$OPENWRT_DIR/feeds/packages"
+          # LEDE converts each named constraint separately. Keep both bounds and the PCRE variant.
+          sed -Ei 's/^( *EXTRA_DEPENDS:=)(nginx-ssl-util.*) \(>=1\.5-1\) \(<2\)$/\1\2 (>=1.5-1), \2 (<2)/' net/nginx/Makefile
+          sed -i 's/CONFLICTS:=nginx-ssl-util-nopcre,$/CONFLICTS:=nginx-ssl-util-nopcre/' net/nginx-util/Makefile
+          # vim-fuller bundles the runtime itself, so installrtbase must run even without vim-runtime.
+          sed -i -f - utils/vim/Makefile <<'SED'
+          /^ifneq ($(CONFIG_PACKAGE_vim-runtime)$(CONFIG_PACKAGE_vim-help),)$/s/,)$/$(CONFIG_PACKAGE_vim-fuller),)/
+          SED
+
       - name: Expand and verify Raspberry Pi 3 configuration
         run: |
           python3 scripts/rpi3-packages.py merge "$CONFIG_FILE" "$EXTRA_CONFIG" > build-logs/requested.config
@@ -191,7 +202,8 @@ jobs:
       - name: Compile firmware
         run: |
           cd "$OPENWRT_DIR"
-          (make -j"$(nproc)" || make -j1 V=s) 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/compile.log"
+          # Preserve per-package logs even when the serial retry stops at a different package.
+          (make -j"$(nproc)" BUILD_LOG=1 || make -j1 V=s) 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/compile.log"
 
       - name: Verify and collect Raspberry Pi 3 firmware
         id: collect
