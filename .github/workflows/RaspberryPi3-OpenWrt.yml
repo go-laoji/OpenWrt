@@ -359,10 +359,18 @@ jobs:
             echo "- $(grep '^LEDE:' build-inputs.txt)"
             echo "- [$GITHUB_REF_NAME 构建记录]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID)"
           } > "$RUNNER_TEMP/release.md"
+          # Reuse a pre-existing tag without asking the workflow token to target an older commit.
+          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" |
+            jq -r --arg ref "refs/tags/$TAG" '.[] | select(.ref == $ref) | .object.sha')
+          target=(--target "$SOURCE_SHA")
+          if [[ -n "$tag_sha" ]]; then
+            [[ "$tag_sha" == "$SOURCE_SHA" ]] || { echo "::error::$TAG points to another commit"; exit 1; }
+            target=(--verify-tag)
+          fi
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" ./* --repo "$GITHUB_REPOSITORY" --clobber
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/release.md"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --notes-file "$RUNNER_TEMP/release.md"
           else
-            gh release create "$TAG" ./* --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" \
+            gh release create "$TAG" ./* --repo "$GITHUB_REPOSITORY" "${target[@]}" \
               --title "$TAG" --notes-file "$RUNNER_TEMP/release.md"
           fi
