@@ -48,7 +48,7 @@ env:
   REQUIRED_PACKAGES: >-
     apk-openssl luci-app-ddns-go ddns-go luci-app-frpc frpc luci-app-store luci-compat luci-lib-taskd
     luci-lib-xterm taskd libuci-lua tar xz-utils
-    luci-theme-argon luci-app-oaf honk luci-app-honk v2ray-geoip v2ray-geosite
+    luci-theme-argon luci-theme-bootstrap uhttpd luci-app-oaf honk luci-app-honk v2ray-geoip v2ray-geosite
     kmod-sched-core kmod-sched-bpf kmod-veth kmod-nft-queue ip-full firewall4
     luci-app-openclash dnsmasq-full ruby-yaml kmod-inet-diag kmod-nft-tproxy kmod-tun
 
@@ -66,10 +66,12 @@ jobs:
       - name: Check build inputs
         run: |
           mkdir -p build-logs
-          for file in "$CONFIG_FILE" "$EXTRA_CONFIG" scripts/rpi3-packages.py "$DIY_SCRIPT" scripts/init-settings.sh scripts/preset-terminal-tools.sh scripts/rpi3-honk-defaults.sh; do
+          scripts=("$DIY_SCRIPT" scripts/preset-terminal-tools.sh scripts/rpi3-honk-defaults.sh
+                   scripts/rpi3-lan.sh scripts/rpi3-defaults.sh)
+          for file in "$CONFIG_FILE" "$EXTRA_CONFIG" scripts/rpi3-packages.py "${scripts[@]}"; do
             test -s "$file"
           done
-          for script in "$DIY_SCRIPT" scripts/init-settings.sh scripts/preset-terminal-tools.sh scripts/rpi3-honk-defaults.sh; do bash -n "$script"; done
+          for script in "${scripts[@]}"; do bash -n "$script"; done
 
       - name: Prepare Linux build environment
         env:
@@ -129,12 +131,13 @@ jobs:
           for pkg in "${istore[@]}"; do test -s "feeds/istore/luci/$pkg/Makefile"; done
           bash -e "$GITHUB_WORKSPACE/$DIY_SCRIPT"
           ./scripts/feeds install -f -p honk honk luci-app-honk
-          ./scripts/feeds install -f -p luci luci-app-openclash
+          ./scripts/feeds install -f -p luci luci-app-openclash luci-theme-argon luci-app-argon-config
           ./scripts/feeds install -f -p istore "${istore[@]}"
           for pkg in honk luci-app-honk; do
             test "package/feeds/honk/$pkg" -ef "feeds/honk/$pkg"
           done
           test -s package/feeds/luci/luci-app-openclash/Makefile
+          test package/feeds/luci/luci-theme-argon -ef feeds/luci/themes/luci-theme-argon
           for pkg in "${istore[@]}"; do
             test "package/feeds/istore/$pkg" -ef "feeds/istore/luci/$pkg"
           done
@@ -144,9 +147,11 @@ jobs:
           done
           bash -e "$GITHUB_WORKSPACE/scripts/preset-terminal-tools.sh"
           install -Dm755 "$GITHUB_WORKSPACE/scripts/rpi3-honk-defaults.sh" files/etc/uci-defaults/zz-rpi3-honk
-          install -Dm755 "$GITHUB_WORKSPACE/scripts/init-settings.sh" files/etc/uci-defaults/99-init-settings
+          install -Dm755 "$GITHUB_WORKSPACE/scripts/rpi3-lan.sh" files/etc/board.d/99-rpi3-lan
+          install -Dm755 "$GITHUB_WORKSPACE/scripts/rpi3-defaults.sh" files/etc/uci-defaults/zz-rpi3-defaults
           {
             echo "Configuration: $GITHUB_SHA"
+            echo 'LAN: DHCP client'
             echo "LEDE: $REPO_URL $REPO_BRANCH $(git rev-parse HEAD)"
             ./scripts/feeds list -s -f
           } > "$GITHUB_WORKSPACE/build-logs/build-inputs.txt"
@@ -240,6 +245,8 @@ jobs:
           test "${#rootfs[@]}" -eq 1
           tar -tzf "${rootfs[0]}" > build-logs/rootfs-files.txt
           for file in usr/bin/apk etc/apk/keys/istore.pem www/luci-static/istore/index.js \
+            etc/board.d/99-rpi3-lan etc/uci-defaults/zz-rpi3-defaults usr/sbin/uhttpd \
+            usr/share/ucode/luci/template/themes/bootstrap/header.ut \
             usr/bin/honk-core usr/libexec/rpcd/honk etc/init.d/openclash etc/uci-defaults/zz-rpi3-honk; do
             grep -Fxq "./$file" build-logs/rootfs-files.txt || { echo "::error::Missing $file in rootfs"; exit 1; }
           done
@@ -353,6 +360,9 @@ jobs:
           {
             echo '### Raspberry Pi 3B / 3B+ · bcm27xx/bcm2710 · ARM64'
             echo '首次刷机使用 factory.img.gz，升级使用 sysupgrade.img.gz。软件包格式为 APK，已集成 iStore。'
+            if grep -Fxq 'LAN: DHCP client' build-inputs.txt; then
+              echo '首次刷机请接入启用 DHCP 的可信局域网，在上级路由器的租约列表中查找树莓派地址，用浏览器访问该地址。保留配置升级会沿用原网络设置。'
+            fi
             echo '首次使用请在 LuCI 中初始化 Honk。OpenClash 默认关闭，启用前请下载 ARM64 核心。'
             echo
             grep -E '^(kernel|apk-openssl|luci-app-store|honk|luci-app-honk|luci-app-openclash) ' ./*.manifest | sed 's/^/- /'
