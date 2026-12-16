@@ -13,9 +13,9 @@
 if [[ ${HONK_PROFILE:-false} != true ]]; then
   rm -rf feeds/packages/net/mosdns feeds/packages/net/smartdns
   rm -rf feeds/luci/applications/luci-app-mosdns
+  rm -rf feeds/luci/themes/luci-theme-argon
 fi
 rm -rf feeds/packages/net/msd_lite
-rm -rf feeds/luci/themes/luci-theme-argon
 rm -rf feeds/luci/themes/luci-theme-netgear
 rm -rf feeds/luci/applications/luci-app-netdata
 rm -rf feeds/luci/applications/luci-app-serverchan
@@ -61,8 +61,11 @@ fi
 
 # Themes
 git clone --depth=1 -b 18.06 https://github.com/kiddin9/luci-theme-edge package/luci-theme-edge
-git clone --depth=1 -b 18.06 https://github.com/jerrykuku/luci-theme-argon package/luci-theme-argon
-git clone --depth=1 https://github.com/jerrykuku/luci-app-argon-config package/luci-app-argon-config
+# 树莓派 3 使用 LEDE 的 ucode 主题和配套配置页面。
+if [[ ${HONK_PROFILE:-false} != true ]]; then
+  git clone --depth=1 -b 18.06 https://github.com/jerrykuku/luci-theme-argon package/luci-theme-argon
+  git clone --depth=1 https://github.com/jerrykuku/luci-app-argon-config package/luci-app-argon-config
+fi
 git clone --depth=1 https://github.com/xiaoqingfengATGH/luci-theme-infinityfreedom package/luci-theme-infinityfreedom
 git_sparse_clone main https://github.com/haiibo/packages luci-theme-atmaterial luci-theme-opentomcat luci-theme-netgear
 
@@ -92,11 +95,13 @@ if [[ ! -f feeds/istore/luci/luci-app-store/Makefile ]]; then
   git_sparse_clone main https://github.com/linkease/istore luci
 fi
 
-# 在线用户
-git_sparse_clone main https://github.com/haiibo/packages luci-app-onliner
-sed -i '$i uci set nlbwmon.@nlbwmon[0].refresh_interval=2s' package/lean/default-settings/files/zzz-default-settings
-sed -i '$i uci commit nlbwmon' package/lean/default-settings/files/zzz-default-settings
-chmod 755 package/luci-app-onliner/root/usr/share/onliner/setnlbw.sh
+# 在线用户页面依赖 nlbwmon，树莓派 3 不安装这两个插件。
+if [[ ${HONK_PROFILE:-false} != true ]]; then
+  git_sparse_clone main https://github.com/haiibo/packages luci-app-onliner
+  sed -i '$i uci set nlbwmon.@nlbwmon[0].refresh_interval=2s' package/lean/default-settings/files/zzz-default-settings
+  sed -i '$i uci commit nlbwmon' package/lean/default-settings/files/zzz-default-settings
+  chmod 755 package/luci-app-onliner/root/usr/share/onliner/setnlbw.sh
+fi
 
 # x86 型号只显示 CPU 型号
 sed -i 's/${g}.*/${a}${b}${c}${d}${e}${f}${hydrid}/g' package/lean/autocore/files/x86/autocore
