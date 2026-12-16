@@ -4,9 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: 'Publish a release when building the default branch'
+        description: 'Publish a release from main or develop'
         type: boolean
         default: true
+      publish_run_id:
+        description: 'Publish an existing successful run from this branch without rebuilding (optional run ID)'
+        type: string
+        required: false
   schedule:
     - cron: '0 23 * * 1'
   push:
@@ -23,7 +27,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: raspberrypi3-${{ github.ref }}
+  group: raspberrypi3-${{ github.ref }}-${{ inputs.publish_run_id || 'build' }}
   cancel-in-progress: true
 
 defaults:
@@ -50,11 +54,9 @@ env:
 
 jobs:
   build:
+    if: github.event_name != 'workflow_dispatch' || !inputs.publish_run_id
     runs-on: ubuntu-24.04
     timeout-minutes: 360
-    outputs:
-      firmware_id: ${{ steps.firmware.outputs.artifact-id }}
-      tag: ${{ steps.collect.outputs.tag }}
     steps:
       - name: Checkout configuration
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -206,7 +208,6 @@ jobs:
           (make -j"$(nproc)" BUILD_LOG=1 || make -j1 V=s) 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/compile.log"
 
       - name: Verify and collect Raspberry Pi 3 firmware
-        id: collect
         run: |
           shopt -s nullglob
           kernel_configs=("$OPENWRT_DIR"/build_dir/target-*/linux-bcm27xx_bcm2710/linux-[0-9]*/.config)
@@ -261,7 +262,6 @@ jobs:
           tar -czf "$GITHUB_WORKSPACE/artifacts/Packages.tar.gz" "${packages[@]}" "${indexes[@]}"
           cd "$GITHUB_WORKSPACE/artifacts"
           sha256sum -- * > sha256sums
-          echo "tag=$FIRMWARE_TAG-$(date +%Y.%m.%d)" >> "$GITHUB_OUTPUT"
           {
             echo '### Raspberry Pi 3 / LEDE / bcm27xx-bcm2710'
             echo "Verified factory and sysupgrade images with ${#packages[@]} APK packages."
@@ -269,7 +269,6 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload verified firmware
-        id: firmware
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: RaspberryPi3-${{ github.run_id }}-${{ github.run_attempt }}
@@ -299,27 +298,58 @@ jobs:
   publish:
     needs: build
     if: >-
-      github.ref_name == github.event.repository.default_branch &&
-      (github.event_name != 'workflow_dispatch' || inputs.publish)
+      !cancelled() &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') &&
+      (github.event_name != 'workflow_dispatch' || inputs.publish) &&
+      (needs.build.result == 'success' ||
+       (needs.build.result == 'skipped' && inputs.publish_run_id != ''))
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       actions: read
+    env:
+      SOURCE_RUN_ID: ${{ inputs.publish_run_id || github.run_id }}
     steps:
+      - name: Identify the firmware build and release tag
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$SOURCE_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID")
+          jq -e --arg repo "$GITHUB_REPOSITORY" --arg branch "$GITHUB_REF_NAME" '
+            .path == ".github/workflows/RaspberryPi3-OpenWrt.yml" and
+            .head_repository.full_name == $repo and .head_branch == $branch and
+            (.event == "push" or .event == "schedule" or .event == "workflow_dispatch")
+          ' <<< "$run" >/dev/null
+          if [[ "$SOURCE_RUN_ID" != "$GITHUB_RUN_ID" ]]; then
+            jq -e '.conclusion == "success"' <<< "$run" >/dev/null
+          fi
+          day=$(date -d "$(jq -r .created_at <<< "$run")" +%Y.%m.%d)
+          {
+            echo "sha=$(jq -r .head_sha <<< "$run")"
+            echo "artifact=$FIRMWARE_TAG-$SOURCE_RUN_ID-$(jq -r .run_attempt <<< "$run")"
+            echo "tag=$FIRMWARE_TAG-$day-$GITHUB_REF_NAME-$(jq -r .run_number <<< "$run")"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Download verified firmware
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.build.outputs.firmware_id }}
+          github-token: ${{ github.token }}
+          run-id: ${{ env.SOURCE_RUN_ID }}
+          name: ${{ steps.source.outputs.artifact }}
           path: artifacts
-          merge-multiple: true
+          digest-mismatch: error
 
       - name: Publish Raspberry Pi 3 release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.build.outputs.tag }}
+          TAG: ${{ steps.source.outputs.tag }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
         run: |
           cd artifacts
           sha256sum -c sha256sums
+          grep -Fxq "Configuration: $SOURCE_SHA" build-inputs.txt
           {
             echo '### Raspberry Pi 3B / 3B+ · bcm27xx/bcm2710 · ARM64'
             echo '首次刷机使用 factory.img.gz，升级使用 sysupgrade.img.gz。软件包格式为 APK，已集成 iStore。'
@@ -327,12 +357,12 @@ jobs:
             echo
             grep -E '^(kernel|apk-openssl|luci-app-store|honk|luci-app-honk|luci-app-openclash) ' ./*.manifest | sed 's/^/- /'
             echo "- $(grep '^LEDE:' build-inputs.txt)"
-            echo "- [构建记录]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+            echo "- [$GITHUB_REF_NAME 构建记录]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID)"
           } > "$RUNNER_TEMP/release.md"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" ./* --repo "$GITHUB_REPOSITORY" --clobber
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/release.md"
           else
-            gh release create "$TAG" ./* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            gh release create "$TAG" ./* --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" \
               --title "$TAG" --notes-file "$RUNNER_TEMP/release.md"
           fi
