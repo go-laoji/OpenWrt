@@ -14,11 +14,14 @@ EXCLUDED_PACKAGES = re.compile(
 )
 
 
+def disabled_packages(profile):
+    return set(re.findall(r"^# CONFIG_PACKAGE_(\S+) is not set$", profile, re.M))
+
+
 def merge(profile, shared):
     # Board options override shared settings, including the suboptions of disabled apps.
     keys = set(re.findall(r"^(?:# )?(CONFIG_[^ =\n]+)", profile, re.M))
-    disabled = set(re.findall(r"^# (CONFIG_PACKAGE_[^ ]+) is not set$", profile, re.M))
-    prefixes = tuple(pkg + "_" for pkg in disabled)
+    prefixes = tuple("CONFIG_PACKAGE_" + pkg + "_" for pkg in disabled_packages(profile))
     lines = [profile.rstrip()]
     for line in shared.splitlines():
         key = line.removeprefix("# ").split("=", 1)[0].split(" ", 1)[0]
@@ -27,9 +30,11 @@ def merge(profile, shared):
     return "\n".join(lines) + "\n"
 
 
-def check(packages, required):
+def check(packages, required, profile):
     missing = set(required) - packages
-    unexpected = sorted(pkg for pkg in packages if EXCLUDED_PACKAGES.match(pkg))
+    # Kconfig selects can override an explicit "is not set" in the board profile.
+    disabled = disabled_packages(profile)
+    unexpected = sorted(pkg for pkg in packages if pkg in disabled or EXCLUDED_PACKAGES.match(pkg))
     if missing:
         raise SystemExit("Missing packages: " + ", ".join(sorted(missing)))
     if unexpected:
@@ -41,11 +46,12 @@ if __name__ == "__main__":
     parser.add_argument("mode", choices=("merge", "config", "manifest"))
     parser.add_argument("path", type=Path)
     parser.add_argument("value", help="shared configuration file or space-separated required packages")
+    parser.add_argument("--profile", type=Path, default=Path(__file__).resolve().parents[1] / "configs/rpi3.config")
     args = parser.parse_args()
     content = args.path.read_text()
     if args.mode == "merge":
         print(merge(content, Path(args.value).read_text()), end="")
     elif args.mode == "config":
-        check(set(re.findall(r"^CONFIG_PACKAGE_(\S+)=y$", content, re.M)), args.value.split())
+        check(set(re.findall(r"^CONFIG_PACKAGE_(\S+)=y$", content, re.M)), args.value.split(), args.profile.read_text())
     else:
-        check({line.split()[0] for line in content.splitlines() if line.strip()}, args.value.split())
+        check({line.split()[0] for line in content.splitlines() if line.strip()}, args.value.split(), args.profile.read_text())

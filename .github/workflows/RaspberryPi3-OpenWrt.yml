@@ -46,7 +46,7 @@ env:
   UPLOAD_BIN_DIR: false
   FIRMWARE_TAG: RaspberryPi3
   REQUIRED_PACKAGES: >-
-    apk-openssl luci-app-ddns-go luci-app-store luci-compat luci-lib-taskd
+    apk-openssl luci-app-ddns-go ddns-go luci-app-frpc frpc luci-app-store luci-compat luci-lib-taskd
     luci-lib-xterm taskd libuci-lua tar xz-utils
     luci-theme-argon luci-app-oaf honk luci-app-honk v2ray-geoip v2ray-geosite
     kmod-sched-core kmod-sched-bpf kmod-veth kmod-nft-queue ip-full firewall4
